@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>trailer stage</title>
+<style>
+@font-face { font-family: Silk; src: url(tr/silkscreen-latin-400-normal.woff2) format("woff2"); font-weight: 400; }
+@font-face { font-family: Silk; src: url(tr/silkscreen-latin-700-normal.woff2) format("woff2"); font-weight: 700; }
+html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; background: #000; }
+#cam { position: absolute; inset: 0; overflow: hidden; background: #12181a; }
+#wrap { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+#app { border: 0; display: block; background: #12181a; }
+#ov { position: absolute; inset: 0; pointer-events: none; font-family: Silk, monospace; color: #e9efe6; }
+.t { position: absolute; white-space: nowrap; text-transform: uppercase; letter-spacing: .04em; }
+.sh { text-shadow: 6px 6px 0 #0b0f10; }
+.y { color: #f4c24d; }
+#flash { position: absolute; inset: 0; background: #fff; opacity: 0; }
+#fade { position: absolute; inset: 0; background: #000; opacity: 0; }
+#vig { position: absolute; inset: 0; opacity: 0; }
+#cursor { position: absolute; width: 40px; height: 48px; opacity: 0; image-rendering: pixelated; }
+canvas.lineup { position: absolute; image-rendering: pixelated; }
+</style></head>
+<body>
+<div id="cam">
+  <div id="wrap"><iframe id="app" src="index.html" width="960" height="540"></iframe></div>
+  <div id="vig"></div>
+  <div id="ov"></div>
+  <svg id="cursor" viewBox="0 0 10 12" shape-rendering="crispEdges">
+    <path d="M0 0h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h-3v1h1v1h1v1h-2v-1h-1v-1h-1v1h-1v1h-1z" fill="#0b0f10"/>
+    <path d="M1 2h1v1h1v1h1v1h1v1h1v1h1v1h-3v1h1v1h1v1h-1v-1h-1v-1h-1v1h-1v1h0z" fill="#fff"/>
+  </svg>
+  <div id="flash"></div>
+  <div id="fade"></div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const frameEl = $("app"), wrap = $("wrap"), ov = $("ov");
+const W = () => frameEl.contentWindow, O = () => W().__outfit, D = () => O().dev;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lin = (f, a, b) => clamp((f - a) / (b - a));
+const eo = (x) => 1 - Math.pow(1 - x, 3);           // ease out cubic
+const eob = (x) => { const c = 1.9; return 1 + (c + 1) * Math.pow(x - 1, 3) + c * Math.pow(x - 1, 2); };  // ease out back
+
+// ---------------------------------------------------------------- iframe modes
+const GAME_CSS = `
+  header.bar, .pad, .acts, .hist, .hint, .closet { display: none !important; }
+  .app { display: block !important; max-width: none !important; padding: 0 !important; gap: 0 !important; }
+  .stage { height: 100vh !important; border-radius: 0 !important; box-shadow: none !important; }
+  body { overflow: hidden !important; }`;
+let modeNow = "";
+function mode(m, w, h) {
+  const doc = W().document;
+  let st = doc.getElementById("tr-style");
+  if (!st) { st = doc.createElement("style"); st.id = "tr-style"; doc.head.append(st); }
+  st.textContent = m === "game" ? GAME_CSS : `body{overflow:hidden!important}`;
+  frameEl.width = w; frameEl.height = h; modeNow = m;
+  W().dispatchEvent(new Event("resize"));
+}
+function cam(zoom, x, y) { wrap.style.transform = `translate(${x}px,${y}px) scale(${zoom})`; }
+function camFill(zoom) { cam(zoom, (1920 - frameEl.width * zoom) / 2, (1080 - frameEl.height * zoom) / 2); }
+function step(n) { D().step(n); }
+function look(patch) { O().setLook(patch); }
+function act(name) { O().act(name); }
+function hold(dir, on) { on ? O().press(dir) : O().release(dir); }
+function el(cls, html, css) { const e = document.createElement("div"); e.className = "t " + cls; e.innerHTML = html; Object.assign(e.style, css || {}); ov.append(e); return e; }
+function clear() { ov.innerHTML = ""; $("flash").style.opacity = 0; $("fade").style.opacity = 0; $("vig").style.opacity = 0; $("cursor").style.opacity = 0; for (const c of document.querySelectorAll("canvas.lineup")) c.remove(); }
+function flash(f, at, len = 6, peak = 0.85) { const k = f - at; if (k >= 0 && k < len) $("flash").style.opacity = peak * (1 - k / len); }
+function vig(op, css) { const v = $("vig"); v.style.opacity = op; if (css) v.style.background = css; }
+function pop(e, f, at, dur = 10, from = 1.4) {      // slam in: scale down from `from`, fade in
+  const k = lin(f, at, at + dur);
+  e.style.opacity = k > 0 ? 1 : 0;
+  e.style.transform = (e.dataset.base || "") + ` scale(${from + (1 - from) * eo(k)})`;
+}
+function slide(e, f, at, dur = 12, dx = -60) {
+  const k = eo(lin(f, at, at + dur));
+  e.style.opacity = k; e.style.transform = (e.dataset.base || "") + ` translateX(${dx * (1 - k)}px)`;
+}
+function out(e, f, at, dur = 8) { if (f >= at) e.style.opacity = 1 - lin(f, at, at + dur); }
+function fadeAll(f, a, b, dir) { const k = lin(f, a, b); $("fade").style.opacity = dir === "in" ? 1 - k : k; }
+
+// screen position of an element inside the iframe
+function rectOf(sel) {
+  const r = W().document.querySelector(sel).getBoundingClientRect();
+  const m = new DOMMatrix(getComputedStyle(wrap).transform);
+  return { x: m.e + (r.left + r.width / 2) * m.a, y: m.f + (r.top + r.height / 2) * m.a };
+}
+let cur = { x: 1500, y: 900 };
+function cursorTo(target, k) {
+  const c = $("cursor"); c.style.opacity = 1;
+  const x = cur.x + (target.x - cur.x) * eo(k), y = cur.y + (target.y - cur.y) * eo(k);
+  c.style.left = x - 4 + "px"; c.style.top = y - 2 + "px";
+  if (k >= 1) cur = { x: target.x, y: target.y };
+  return { x, y };
+}
+function btnIn(sel, text) {
+  const all = [...W().document.querySelectorAll(sel)];
+  return all.find((b) => b.textContent.trim().toLowerCase() === text.toLowerCase()) || all[0];
+}
+
+// ---------------------------------------------------------------- scenes: setup() once, then frame(f) per video frame
+const S = {};
+const PER = 2;   // app ticks (60/s) per video frame (30/s)
+
+S.intro = { len: 75,
+  setup() { clear(); mode("game", 960, 540); camFill(2); D().freeze(true);
+    look(Object.assign({}, D().DEFAULT_LOOK)); step(2);
+    this.a = el("sh", "VOIDMONKX", { left: "0", width: "1920px", textAlign: "center", top: "470px", fontSize: "88px", fontWeight: 700 });
+    this.b = el("", "presents", { left: "0", width: "1920px", textAlign: "center", top: "590px", fontSize: "30px", color: "#8fa196", letterSpacing: ".3em" });
+  },
+  frame(f) { $("fade").style.opacity = 1; $("fade").style.background = "#000";
+    // text sits above the fade: move it on top
+    ov.style.zIndex = 5;
+    const k = lin(f, 6, 22) - lin(f, 58, 72);
+    this.a.style.opacity = k; this.b.style.opacity = lin(f, 18, 32) - lin(f, 58, 72);
+    this.a.style.transform = `translateY(${(1 - eo(lin(f, 6, 22))) * 20}px)`;
+    step(PER);
+  } };
+
+S.title = { len: 135,
+  setup() { clear(); ov.style.zIndex = ""; mode("game", 960, 640); cam(2, 0, -40);
+    D().wearMood("heroic"); step(2);
+    vig(1, "linear-gradient(180deg, rgba(8,12,13,.82) 0%, rgba(8,12,13,.35) 38%, rgba(8,12,13,0) 55%, rgba(8,12,13,.45) 100%)");
+    this.t = el("sh", "Yard<br>Outfitter", { left: "0", width: "1920px", textAlign: "center", top: "70px", fontSize: "150px", fontWeight: 700, lineHeight: "1", whiteSpace: "normal" });
+    this.t.style.transformOrigin = "50% 30%";
+    this.s = el("sh y", "Dress it. Walk it. Export it.", { left: "0", width: "1920px", textAlign: "center", top: "400px", fontSize: "40px" });
+    hold("right", true);
+  },
+  frame(f) {
+    fadeAll(f, 0, 10, "in");
+    if (f === 58) hold("right", false);
+    if (f === 84) act("wave");
+    pop(this.t, f, 30, 9, 1.6); flash(f, 30, 7, 0.9);
+    slide(this.s, f, 52, 14, 0); this.s.style.transform = `translateY(${(1 - eo(lin(f, 52, 66))) * 24}px)`;
+    step(PER);
+  } };
+
+S.dress = { len: 165,
+  setup() { clear(); mode("game", 640, 360); cam(3, -120, 0); D().wearMood("sunny"); step(2);
+    vig(1, "linear-gradient(90deg, rgba(8,12,13,0) 0%, rgba(8,12,13,0) 46%, rgba(8,12,13,.78) 66%, rgba(8,12,13,.9) 100%)");
+    this.a = el("sh", "Dress", { left: "1170px", top: "300px", fontSize: "116px", fontWeight: 700 });
+    this.b = el("sh y", "anyone.", { left: "1170px", top: "430px", fontSize: "116px", fontWeight: 700 });
+    this.c = el("", "30 hairstyles · 32 tops<br>24 hats · 19 things to hold", { left: "1176px", top: "620px", fontSize: "34px", color: "#cfd8cc", lineHeight: "1.5", whiteSpace: "normal", width: "640px" });
+    this.n = 0;
+  },
+  frame(f) {
+    slide(this.a, f, 4, 12, 80); slide(this.b, f, 12, 12, 80); this.c.style.opacity = lin(f, 20, 30);
+    if (f >= 15 && f % 15 === 0 && f < 160) { O().shuffle(); this.n++; }
+    if (f >= 15 && f % 15 === 0) flash(0, 0, 4, 0.35); else if (f >= 15 && f % 15 === 1) $("flash").style.opacity = 0.15; else $("flash").style.opacity = 0;
+    step(PER);
+  } };
+
+const MOODS = [["winter", "First snow"], ["neon", "Neon"], ["cosmic", "Cosmic"], ["spooky", "Spooky"], ["inferno", "Inferno"]];
+S.moods = { len: 225,
+  setup() { clear(); mode("game", 768, 432); camFill(2.5);
+    vig(1, "linear-gradient(180deg, rgba(8,12,13,.7) 0%, rgba(8,12,13,0) 26%, rgba(8,12,13,0) 70%, rgba(8,12,13,.75) 100%)");
+    this.h = el("sh", "21 moods", { left: "90px", top: "70px", fontSize: "84px", fontWeight: 700 });
+    this.h2 = el("sh", "yard · weather · music · effects", { left: "96px", top: "178px", fontSize: "30px", color: "#cfd8cc" });
+    this.m = el("sh y", "", { left: "90px", top: "930px", fontSize: "64px", fontWeight: 700 });
+  },
+  frame(f) {
+    const i = Math.floor(f / 45), k = f % 45;
+    if (k === 0 && MOODS[i]) { D().wearMood(MOODS[i][0]); act(i % 2 ? "cheer" : "power"); this.m.textContent = "▸ " + MOODS[i][1]; }
+    if (f >= 45) flash(k, 0, 5, 0.7);
+    slide(this.h, f, 0, 12, -80); slide(this.h2, f, 6, 12, -80);
+    slide(this.m, k, 0, 8, -50);
+    step(PER);
+  } };
+
+const MOVES = [["walk", 0], ["run", 45], ["jump", 95], ["dance", 118], ["power", 160], ["float", 196]];
+S.moves = { len: 240,
+  setup() { clear(); mode("game", 960, 540); camFill(2); D().wearMood("sweet"); step(2);
+    vig(1, "linear-gradient(90deg, rgba(8,12,13,.82) 0%, rgba(8,12,13,.45) 28%, rgba(8,12,13,0) 45%)");
+    this.w = MOVES.map(([n], i) => el("sh", n + ".", { left: "100px", top: 210 + i * 118 + "px", fontSize: "92px", fontWeight: 700, opacity: 0 }));
+    hold("right", true);
+  },
+  frame(f) {
+    if (f === 45) act("run");
+    if (f === 92) { hold("right", false); }
+    if (f === 95) act("jump");
+    if (f === 116) act("run");          // run off again for the rest
+    if (f === 118) act("dance");
+    if (f === 160) act("power");
+    if (f === 196) { act("float"); hold("left", true); }
+    if (f === 226) hold("left", false);
+    MOVES.forEach(([n, at], i) => {
+      const e = this.w[i], next = MOVES[i + 1] ? MOVES[i + 1][1] : 999;
+      slide(e, f, at, 8, -70);
+      e.style.color = f >= at && f < next ? "#f4c24d" : "#5c6b64";
+    });
+    flash(f, 0, 6, 0.5);
+    step(PER);
+  } };
+
+const PICKS = [["hair", 12], ["hat", 50], ["back", 88], ["item", 126]];
+S.closet = { len: 165,
+  setup() { clear(); mode("ui", 1280, 720); cam(1.5, 0, 0);
+    if (O().me) {} D().wearMood("sunny"); O().setTab("mood"); step(2);
+    W().scrollTo(0, 0);
+    this.cap = el("sh", "250+ pieces · 60 colors", { left: "0", width: "1920px", textAlign: "center", top: "960px", fontSize: "54px", fontWeight: 700,
+      background: "linear-gradient(90deg, transparent, rgba(8,12,13,.92) 20%, rgba(8,12,13,.92) 80%, transparent)", padding: "22px 0" });
+    cur = { x: 1700, y: 1000 }; this.plan = null;
+  },
+  frame(f) {
+    fadeAll(f, 0, 8, "in");
+    slide(this.cap, f, 6, 12, 0); this.cap.style.transform = `translateY(${(1 - eo(lin(f, 6, 18))) * 40}px)`;
+    // each pick: move to tab (12f), click, move to an option (14f), click
+    for (const [tab, at] of PICKS) {
+      if (f === at) this.from = { ...cur }, this.tabPos = rectOf(`#tabs button:nth-child(${[...W().document.querySelectorAll("#tabs button")].findIndex((b) => b.textContent.trim().toLowerCase() === tab) + 1})`);
+      if (f >= at && f <= at + 12) cursorTo(this.tabPos, lin(f, at, at + 12));
+      if (f === at + 12) { btnIn("#tabs button", tab).click(); }
+      if (f === at + 14) { const opts = [...W().document.querySelectorAll("#panel .opts button")]; this.opt = opts[Math.min(opts.length - 1, 5 + (at % 7))]; this.optPos = rectOf("#panel .opts button:nth-of-type(1)"); const r = this.opt.getBoundingClientRect(), m = new DOMMatrix(getComputedStyle(wrap).transform); this.optPos = { x: m.e + (r.left + r.width / 2) * m.a, y: m.f + (r.top + r.height / 2) * m.a }; }
+      if (f > at + 14 && f <= at + 28) cursorTo(this.optPos, lin(f, at + 14, at + 28));
+      if (f === at + 28) this.opt.click();
+    }
+    // click squash
+    const c = $("cursor"); const clicked = PICKS.some(([, at]) => f - (at + 12) >= 0 && f - (at + 12) < 3 || f - (at + 28) >= 0 && f - (at + 28) < 3);
+    c.style.transform = clicked ? "scale(.85)" : "";
+    step(PER);
+  } };
+
+S.export = { len: 120,
+  setup() { clear(); mode("ui", 1280, 900); cam(1.2, 192, 0); step(2);
+    this.cap = el("sh", "Export sprite sheets <span class='y'>for your own games</span>", { left: "0", width: "1920px", textAlign: "center", top: "975px", fontSize: "46px", fontWeight: 700,
+      background: "linear-gradient(90deg, transparent, rgba(8,12,13,.94) 15%, rgba(8,12,13,.94) 85%, transparent)", padding: "20px 0" });
+    cur = { x: 1300, y: 600 }; this.btn = rectOf("#export");
+  },
+  frame(f) {
+    if (f <= 14) cursorTo(this.btn, lin(f, 0, 14));
+    if (f === 15) { W().document.getElementById("export").click(); }
+    if (f >= 19) $("cursor").style.opacity = 0;
+    $("cursor").style.transform = f >= 15 && f < 18 ? "scale(.85)" : "";
+    if (f >= 18) { const k = eo(lin(f, 18, 119)), z = 1.2 + 0.08 * k; cam(z, 960 - 640 * z, -30 * k); }
+    slide(this.cap, f, 22, 12, 0); this.cap.style.transform = `translateY(${(1 - eo(lin(f, 22, 34))) * 40}px)`;
+    step(PER);
+  } };
+
+S.end = { len: 165,
+  setup() { clear(); const ex = W().document.getElementById("ex-close"); if (ex && !W().document.getElementById("ex").hidden) ex.click();
+    mode("game", 960, 1200); cam(2, 0, 0); D().wearMood("dreamy"); step(2);
+    vig(1, "rgba(8,12,13,.8)");
+    const looks = this.looks = [];
+    const moods = ["heroic", "neon", "spooky", "winter", "inferno"];
+    this.cv = moods.map((m, i) => {
+      D().wearMood(m); const l = D().current();
+      const c = document.createElement("canvas"); c.className = "lineup"; document.getElementById("cam").insertBefore(c, ov);
+      c._look = l; return c;
+    });
+    D().wearMood("dreamy");
+    this.t = el("sh", "Yard Outfitter", { left: "0", width: "1920px", textAlign: "center", top: "90px", fontSize: "120px", fontWeight: 700 });
+    this.p = el("sh y", "Play free in your browser", { left: "0", width: "1920px", textAlign: "center", top: "810px", fontSize: "44px" });
+    this.u = el("sh", "toltecs101.github.io/yard-outfitter", { left: "0", width: "1920px", textAlign: "center", top: "885px", fontSize: "40px", textTransform: "none" });
+    this.v = el("", "VOIDMONKX", { left: "0", width: "1920px", textAlign: "center", top: "985px", fontSize: "30px", color: "#8fa196", letterSpacing: ".3em" });
+  },
+  frame(f) {
+    flash(f, 0, 6, 0.6);
+    pop(this.t, f, 0, 9, 1.4);
+    const phase = (f >> 3) & 1;
+    this.cv.forEach((c, i) => {
+      const src = D().sprite(c._look, undefined, phase), s = 11;
+      c.width = src.width; c.height = src.height; c.getContext("2d").drawImage(src, 0, 0);
+      const k = eob(lin(f, 8 + i * 4, 22 + i * 4));
+      c.style.width = src.width * s + "px"; c.style.height = src.height * s + "px";
+      c.style.left = 960 + (i - 2) * 330 - src.width * s / 2 + "px";
+      c.style.top = 250 + (1 - k) * 80 + "px"; c.style.opacity = clamp(k * 2);
+    });
+    slide(this.p, f, 34, 12, 0); slide(this.u, f, 42, 12, 0); this.v.style.opacity = lin(f, 52, 66);
+    fadeAll(f, 140, 164, "out");
+    step(PER);
+  } };
+
+window.TR = { S, ready: () => !!(frameEl.contentWindow && frameEl.contentWindow.__outfit),
+  setup: (n) => { S[n].setup(); }, frame: (n, f) => { S[n].frame(f); }, len: (n) => S[n].len };
+</script>
+</body></html>
